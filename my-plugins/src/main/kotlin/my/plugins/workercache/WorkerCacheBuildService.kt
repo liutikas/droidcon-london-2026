@@ -28,14 +28,18 @@ abstract class WorkerCacheBuildService : BuildService<BuildServiceParameters.Non
         val buildScopeServices = servicesField.get(buildServiceRegistry) as ServiceRegistry
 
         val startParameter = buildScopeServices.get(StartParameter::class.java)
+        val workExecutionTracker = buildScopeServices.get(WorkExecutionTracker::class.java)
 
         WorkerCache(
             controller = buildScopeServices.get(BuildCacheController::class.java),
             vfs = buildScopeServices.get(FileSystemAccess::class.java),
             deleter = buildScopeServices.get(Deleter::class.java),
-            buildOperationRunner = buildScopeServices.get(BuildOperationRunner::class.java),
-            workExecutionTracker = buildScopeServices.get(WorkExecutionTracker::class.java),
-            buildPath = buildScopeServices.get(BuildState::class.java).identityPath.asString(),
+            workExecutionTracker = workExecutionTracker,
+            buildScanOperations = SyntheticTaskBuildOperations(
+                buildOperationRunner = buildScopeServices.get(BuildOperationRunner::class.java),
+                workExecutionTracker = workExecutionTracker,
+                buildPath = buildScopeServices.get(BuildState::class.java).identityPath.asString(),
+            ),
             buildCacheEnabled = startParameter.isBuildCacheEnabled,
             rerunTasks = startParameter.isRerunTasks,
             buildCacheDebugLogging = startParameter.isBuildCacheDebugLogging,

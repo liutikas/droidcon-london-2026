@@ -21,7 +21,8 @@ This project demonstrates an alternative pattern using [Metalava](https://androi
 
 - `my-plugins/` — Included build providing the caching infrastructure and sample plugin:
   - [`WorkerCacheBuildService.kt`](my-plugins/src/main/kotlin/my/plugins/workercache/WorkerCacheBuildService.kt) — Shared `BuildService` that acquires Gradle's `BuildCacheController`, `FileSystemAccess`, `Deleter`, `BuildOperationRunner`, `WorkExecutionTracker`, and `StartParameter`.
-  - [`WorkerCache.kt`](my-plugins/src/main/kotlin/my/plugins/workercache/WorkerCache.kt) — Computes VFS-backed cache keys, loads/stores via `BuildCacheController`, handles Gradle cache flags, and emits synthetic build operations for Build Scans.
+  - [`WorkerCache.kt`](my-plugins/src/main/kotlin/my/plugins/workercache/WorkerCache.kt) — Computes VFS-backed cache keys, loads/stores via `BuildCacheController`, and handles Gradle cache flags.
+  - [`SyntheticTaskBuildOperations.kt`](my-plugins/src/main/kotlin/my/plugins/workercache/SyntheticTaskBuildOperations.kt) — Emits synthetic build operations so Gradle Build Scans / Develocity report per-unit `FROM-CACHE` hits, keys, and pack/unpack operations.
   - [`InputTreeSpec.kt`](my-plugins/src/main/kotlin/my/plugins/workercache/InputTreeSpec.kt), [`OutputTreeSpec.kt`](my-plugins/src/main/kotlin/my/plugins/workercache/OutputTreeSpec.kt), [`WorkerCacheEntity.kt`](my-plugins/src/main/kotlin/my/plugins/workercache/WorkerCacheEntity.kt), [`WorkerCacheOutcome.kt`](my-plugins/src/main/kotlin/my/plugins/workercache/WorkerCacheOutcome.kt) — Data types for cache inputs, outputs, `CacheableEntity`, and cache outcomes (`HIT`, `MISS_STORED`, `MISS_UNCACHED`).
   - [`MetalavaTask.kt`](my-plugins/src/main/kotlin/my/plugins/MetalavaTask.kt) — `@DisableCachingByDefault` task that executes Metalava inside `WorkerCache.executeCached`.
   - [`MyProjectPlugin.kt`](my-plugins/src/main/kotlin/my/plugins/MyProjectPlugin.kt) — Registers `WorkerCacheBuildService` and wires `:generateApi` for Java/Kotlin projects.
@@ -65,7 +66,7 @@ This prototype reaches into three Gradle internals that are not part of Gradle's
 
 1. `DefaultBuildServicesRegistry.services` ([`WorkerCacheBuildService.kt`](my-plugins/src/main/kotlin/my/plugins/workercache/WorkerCacheBuildService.kt)) — retrieves build-scoped internal services (`BuildCacheController`, `FileSystemAccess`, `Deleter`, `BuildOperationRunner`, `WorkExecutionTracker`, `StartParameter`).
 2. `BuildCacheLoadResult.getResultingSnapshots()` ([`WorkerCache.kt`](my-plugins/src/main/kotlin/my/plugins/workercache/WorkerCache.kt)) — invoked via `Method` to avoid a return-type descriptor mismatch caused by `gradleApi()` relocating Guava's `ImmutableSortedMap`.
-3. `DefaultWorkExecutionTracker.operationListener.runningTasks` ([`WorkerCache.kt`](my-plugins/src/main/kotlin/my/plugins/workercache/WorkerCache.kt)) — registers synthetic `ExecuteTaskBuildOperationType` operation IDs so Gradle's work execution tracker stays balanced when emitting synthetic Build Scan task operations.
+3. `DefaultWorkExecutionTracker.operationListener.runningTasks` ([`SyntheticTaskBuildOperations.kt`](my-plugins/src/main/kotlin/my/plugins/workercache/SyntheticTaskBuildOperations.kt)) — registers synthetic `ExecuteTaskBuildOperationType` operation IDs so Gradle's work execution tracker stays balanced when emitting synthetic Build Scan task operations.
 
 ## License
 
