@@ -152,7 +152,7 @@ abstract class MetalavaTask : DefaultTask() {
         apiFile.parentFile?.mkdirs()
 
         val taskPath = path
-        val outcome = workerCacheService.get().treeCache.executeCached(
+        val outcome = workerCacheService.get().workerCache.executeCached(
             identity = "$taskPath:metalava",
             workerClass = MetalavaTask::class.java,
             scalarInputs = scalarInputs,

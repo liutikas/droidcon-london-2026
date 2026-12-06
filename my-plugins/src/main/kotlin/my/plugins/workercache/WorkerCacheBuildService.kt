@@ -21,7 +21,7 @@ abstract class WorkerCacheBuildService : BuildService<BuildServiceParameters.Non
     @get:Inject
     protected abstract val buildServiceRegistry: BuildServiceRegistry
 
-    val treeCache: WorkerCache by lazy {
+    val workerCache: WorkerCache by lazy {
         val servicesField = DefaultBuildServicesRegistry::class.java
             .getDeclaredField("services")
             .apply { isAccessible = true }
