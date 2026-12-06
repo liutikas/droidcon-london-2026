@@ -15,6 +15,7 @@ dependencies {
 
 tasks.test {
     useJUnitPlatform()
+    systemProperty("test.kotlin.version", libs.versions.kotlin.get())
 }
 
 gradlePlugin {

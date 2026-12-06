@@ -4,12 +4,19 @@ import java.io.File
 import java.util.jar.JarEntry
 import java.util.jar.JarFile
 import java.util.jar.JarOutputStream
-import java.util.zip.GZIPInputStream
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotEquals
 import kotlin.test.assertTrue
+import my.plugins.FunctionalTestFixtures.cacheContains
+import my.plugins.FunctionalTestFixtures.cacheEntryFiles
+import my.plugins.FunctionalTestFixtures.runGradle
+import my.plugins.FunctionalTestFixtures.wipeDir
+import my.plugins.FunctionalTestFixtures.writeGradleProperties
+import my.plugins.FunctionalTestFixtures.writeJavaGreeter
+import my.plugins.FunctionalTestFixtures.writeJavaPluginBuild
+import my.plugins.FunctionalTestFixtures.writeSettings
 import org.gradle.testkit.runner.GradleRunner
 import org.gradle.testkit.runner.TaskOutcome
 import org.junit.jupiter.api.io.TempDir
@@ -25,24 +32,15 @@ class WorkerCacheFunctionalTest {
         val localCacheDir = tempDir.resolve("classpath-local-cache").apply { mkdirs() }
 
         writeGradleProperties(projectDir)
-        projectDir.resolve("settings.gradle.kts").writeText(
-            settingsWithLocalCache("test-classpath-change", localCacheDir)
-        )
-        projectDir.resolve("build.gradle.kts").writeText(javaLibraryPluginBuild())
+        writeSettings(projectDir, "test-classpath-change", localCacheDir)
+        writeJavaPluginBuild(projectDir)
         writeJavaGreeter(projectDir, version = 1)
 
         val baseClasspath = GradleRunner.create().withPluginClasspath().pluginClasspath
 
-        val run1 = GradleRunner.create()
-            .withProjectDir(projectDir)
-            .withPluginClasspath(baseClasspath)
-            .withArguments("generateApi")
-            .build()
+        val run1 = runGradle(projectDir, "generateApi", pluginClasspath = baseClasspath)
         assertEquals(TaskOutcome.SUCCESS, run1.task(":generateApi")?.outcome, run1.output)
-        assertTrue(
-            run1.output.contains("Metalava completed: MISS_STORED"),
-            run1.output,
-        )
+        assertTrue(run1.output.contains("Metalava completed: MISS_STORED"), run1.output)
         val expectedApi = projectDir.resolve("api/current.txt").readText()
 
         // Repackage the plugin jar with an extra entry and append an extra jar to change the
@@ -78,16 +76,14 @@ class WorkerCacheFunctionalTest {
         }
         assertTrue(projectDir.resolve("api").deleteRecursively())
 
-        val run2 = GradleRunner.create()
-            .withProjectDir(projectDir)
-            .withPluginClasspath(modifiedClasspath + extraJar)
-            .withArguments("generateApi", "--no-configuration-cache")
-            .build()
-        assertEquals(TaskOutcome.SUCCESS, run2.task(":generateApi")?.outcome, run2.output)
-        assertTrue(
-            run2.output.contains("Metalava completed: HIT"),
-            run2.output,
+        val run2 = runGradle(
+            projectDir,
+            "generateApi",
+            "--no-configuration-cache",
+            pluginClasspath = modifiedClasspath + extraJar,
         )
+        assertEquals(TaskOutcome.SUCCESS, run2.task(":generateApi")?.outcome, run2.output)
+        assertTrue(run2.output.contains("Metalava completed: HIT"), run2.output)
         assertEquals(expectedApi, projectDir.resolve("api/current.txt").readText())
     }
 
@@ -98,10 +94,8 @@ class WorkerCacheFunctionalTest {
         val logFile = projectDir.resolve("build-ops.log")
 
         writeGradleProperties(projectDir)
-        projectDir.resolve("settings.gradle.kts").writeText(
-            settingsWithLocalCache("test-build-ops", localCacheDir)
-        )
-        projectDir.resolve("build.gradle.kts").writeText(javaLibraryPluginBuild())
+        writeSettings(projectDir, "test-build-ops", localCacheDir)
+        writeJavaPluginBuild(projectDir)
         writeJavaGreeter(projectDir, version = 1)
 
         val initScript = tempDir.resolve("record-build-ops.init.gradle.kts")
@@ -202,17 +196,14 @@ class WorkerCacheFunctionalTest {
             """.trimIndent()
         )
 
-        fun runWithInitScript(vararg extraArgs: String) = GradleRunner.create()
-            .withProjectDir(projectDir)
-            .withPluginClasspath()
-            .withArguments(
-                listOf("generateApi") + extraArgs + listOf(
-                    "--no-configuration-cache",
-                    "--init-script",
-                    initScript.absolutePath,
-                )
-            )
-            .build()
+        fun runWithInitScript(vararg extraArgs: String) = runGradle(
+            projectDir,
+            *(listOf("generateApi") + extraArgs + listOf(
+                "--no-configuration-cache",
+                "--init-script",
+                initScript.absolutePath,
+            )).toTypedArray(),
+        )
 
         // 1. Cold build: synthetic task reports miss + pack + local store attached to :generateApi[metalava].
         runWithInitScript()
@@ -294,61 +285,18 @@ class WorkerCacheFunctionalTest {
     }
 
     @Test
-    fun `respects --rerun, --rerun-tasks, and --no-build-cache with configuration cache`() {
-        val projectDir = tempDir.resolve("flags-project").apply { mkdirs() }
-        val localCacheDir = tempDir.resolve("flags-local-cache").apply { mkdirs() }
-
-        writeGradleProperties(projectDir)
-        projectDir.resolve("settings.gradle.kts").writeText(
-            settingsWithLocalCache(
-                projectName = "test-worker-cache-flags",
-                localCacheDir = localCacheDir,
-                includes = listOf(":a", ":b"),
-            )
-        )
-        val projectADir = projectDir.resolve("a").apply { mkdirs() }
-        val projectBDir = projectDir.resolve("b").apply { mkdirs() }
-        projectADir.resolve("build.gradle.kts").writeText(javaLibraryPluginBuild())
-        projectBDir.resolve("build.gradle.kts").writeText(javaLibraryPluginBuild())
-        writeJavaGreeter(projectADir, className = "GreeterA", version = 1)
-        writeJavaGreeter(projectBDir, className = "GreeterB", version = 1)
-
-        fun runGradle(vararg args: String) = GradleRunner.create()
-            .withProjectDir(projectDir)
-            .withPluginClasspath()
-            .withArguments(*args)
-            .build()
-
-        val cacheKeyPattern = Regex("[0-9a-f]{32}")
-        fun localCacheEntryFiles(): List<File> =
-            localCacheDir.listFiles().orEmpty().filter { it.isFile && cacheKeyPattern.matches(it.name) }
-
-        fun localCacheContains(needle: String): Boolean =
-            localCacheEntryFiles().any { file ->
-                val text = GZIPInputStream(file.inputStream()).use { it.readBytes().decodeToString() }
-                text.contains(needle) || text.contains(needle.replace(":", "\\:"))
-            }
-
-        fun wipeLocalCache() {
-            assertTrue(localCacheDir.deleteRecursively())
-            localCacheDir.mkdirs()
-        }
+    fun `respects --rerun-tasks with configuration cache`() {
+        val (projectDir, localCacheDir, _, _) = setupTwoSubprojects("test-rerun-tasks")
 
         // 1. Cold build populates local cache + stores configuration cache.
-        val cold = runGradle(":a:generateApi", ":b:generateApi")
+        val cold = runGradle(projectDir, ":a:generateApi", ":b:generateApi")
         assertEquals(TaskOutcome.SUCCESS, cold.task(":a:generateApi")?.outcome, cold.output)
         assertEquals(TaskOutcome.SUCCESS, cold.task(":b:generateApi")?.outcome, cold.output)
-        assertTrue(
-            cold.output.contains("[:a:generateApi] Metalava completed: MISS_STORED"),
-            cold.output,
-        )
-        assertTrue(
-            cold.output.contains("[:b:generateApi] Metalava completed: MISS_STORED"),
-            cold.output,
-        )
+        assertTrue(cold.output.contains("[:a:generateApi] Metalava completed: MISS_STORED"), cold.output)
+        assertTrue(cold.output.contains("[:b:generateApi] Metalava completed: MISS_STORED"), cold.output)
 
-        // 2. --rerun-tasks reuses configuration cache, bypasses warm worker caches for all tasks, and still stores.
-        val rerunTasksWarm = runGradle(":a:generateApi", ":b:generateApi", "--rerun-tasks")
+        // 2. --rerun-tasks reuses configuration cache and bypasses warm caches for all tasks.
+        val rerunTasksWarm = runGradle(projectDir, ":a:generateApi", ":b:generateApi", "--rerun-tasks")
         assertTrue(rerunTasksWarm.output.contains("Reusing configuration cache."), rerunTasksWarm.output)
         assertEquals(TaskOutcome.SUCCESS, rerunTasksWarm.task(":a:generateApi")?.outcome, rerunTasksWarm.output)
         assertEquals(TaskOutcome.SUCCESS, rerunTasksWarm.task(":b:generateApi")?.outcome, rerunTasksWarm.output)
@@ -361,18 +309,29 @@ class WorkerCacheFunctionalTest {
             rerunTasksWarm.output,
         )
 
-        wipeLocalCache()
-        val rerunTasksPopulate = runGradle(":a:generateApi", ":b:generateApi", "--rerun-tasks")
+        // 3. --rerun-tasks still stores entries when build cache is enabled.
+        wipeDir(localCacheDir)
+        val rerunTasksPopulate = runGradle(projectDir, ":a:generateApi", ":b:generateApi", "--rerun-tasks")
         assertTrue(rerunTasksPopulate.output.contains("Reusing configuration cache."), rerunTasksPopulate.output)
         assertTrue(
-            localCacheContains(":a:generateApi:metalava"),
+            cacheContains(localCacheDir, ":a:generateApi:metalava"),
             "Expected --rerun-tasks to still store worker cache entries when build cache is enabled",
         )
+    }
 
-        // 3. --no-build-cache reuses configuration cache, bypasses warm worker caches, and does NOT store.
+    @Test
+    fun `respects --no-build-cache with configuration cache`() {
+        val (projectDir, localCacheDir, projectADir, projectBDir) = setupTwoSubprojects("test-no-build-cache")
+
+        // 1. Cold build populates local cache + stores configuration cache.
+        val cold = runGradle(projectDir, ":a:generateApi", ":b:generateApi")
+        assertEquals(TaskOutcome.SUCCESS, cold.task(":a:generateApi")?.outcome, cold.output)
+        assertEquals(TaskOutcome.SUCCESS, cold.task(":b:generateApi")?.outcome, cold.output)
+
+        // 2. --no-build-cache reuses configuration cache and bypasses warm worker caches.
         assertTrue(projectADir.resolve("api").deleteRecursively())
         assertTrue(projectBDir.resolve("api").deleteRecursively())
-        val noCacheWarm = runGradle(":a:generateApi", ":b:generateApi", "--no-build-cache")
+        val noCacheWarm = runGradle(projectDir, ":a:generateApi", ":b:generateApi", "--no-build-cache")
         assertTrue(noCacheWarm.output.contains("Reusing configuration cache."), noCacheWarm.output)
         assertEquals(TaskOutcome.SUCCESS, noCacheWarm.task(":a:generateApi")?.outcome, noCacheWarm.output)
         assertTrue(
@@ -380,24 +339,30 @@ class WorkerCacheFunctionalTest {
             noCacheWarm.output,
         )
 
-        wipeLocalCache()
+        // 3. --no-build-cache does not store any build cache entries.
+        wipeDir(localCacheDir)
         assertTrue(projectADir.resolve("api").deleteRecursively())
         assertTrue(projectBDir.resolve("api").deleteRecursively())
-        val noCacheEmpty = runGradle(":a:generateApi", ":b:generateApi", "--no-build-cache")
+        val noCacheEmpty = runGradle(projectDir, ":a:generateApi", ":b:generateApi", "--no-build-cache")
         assertTrue(noCacheEmpty.output.contains("Reusing configuration cache."), noCacheEmpty.output)
         assertTrue(
-            localCacheEntryFiles().isEmpty(),
+            cacheEntryFiles(localCacheDir).isEmpty(),
             "Expected --no-build-cache not to store any build cache entries",
         )
+    }
 
-        // 4. Repopulate caches, then verify per-task --rerun skips load ONLY for :a:generateApi while
-        //    :b:generateApi still hits its worker cache.
-        assertTrue(projectADir.resolve("api").deleteRecursively())
-        assertTrue(projectBDir.resolve("api").deleteRecursively())
-        runGradle(":a:generateApi", ":b:generateApi")
+    @Test
+    fun `respects per-task --rerun with configuration cache`() {
+        val (projectDir, localCacheDir, _, projectBDir) = setupTwoSubprojects("test-per-task-rerun")
 
+        // 1. Cold build populates local cache for both subprojects.
+        val cold = runGradle(projectDir, ":a:generateApi", ":b:generateApi")
+        assertEquals(TaskOutcome.SUCCESS, cold.task(":a:generateApi")?.outcome, cold.output)
+        assertEquals(TaskOutcome.SUCCESS, cold.task(":b:generateApi")?.outcome, cold.output)
+
+        // 2. Per-task --rerun skips load ONLY for :a:generateApi while :b:generateApi hits its cache.
         assertTrue(projectBDir.resolve("api").deleteRecursively())
-        val scopedRerun = runGradle(":a:generateApi", "--rerun", ":b:generateApi")
+        val scopedRerun = runGradle(projectDir, ":a:generateApi", "--rerun", ":b:generateApi")
         assertEquals(TaskOutcome.SUCCESS, scopedRerun.task(":a:generateApi")?.outcome, scopedRerun.output)
         assertEquals(TaskOutcome.SUCCESS, scopedRerun.task(":b:generateApi")?.outcome, scopedRerun.output)
         assertTrue(
@@ -409,24 +374,18 @@ class WorkerCacheFunctionalTest {
             scopedRerun.output,
         )
 
-        // 5. Re-running with --rerun reuses its configuration cache entry, still bypasses cache load, and stores.
-        wipeLocalCache()
-        val rerun1 = runGradle(":a:generateApi", "--rerun")
+        // 3. Re-running with --rerun reuses its configuration cache entry, bypasses load, and stores.
+        wipeDir(localCacheDir)
+        val rerun1 = runGradle(projectDir, ":a:generateApi", "--rerun")
+        assertTrue(rerun1.output.contains("[:a:generateApi] Metalava completed: MISS_STORED"), rerun1.output)
         assertTrue(
-            rerun1.output.contains("[:a:generateApi] Metalava completed: MISS_STORED"),
-            rerun1.output,
-        )
-        assertTrue(
-            localCacheContains(":a:generateApi:metalava"),
+            cacheContains(localCacheDir, ":a:generateApi:metalava"),
             "Expected --rerun to store fresh worker cache entries when build cache is enabled",
         )
 
-        val rerun2 = runGradle(":a:generateApi", "--rerun")
+        val rerun2 = runGradle(projectDir, ":a:generateApi", "--rerun")
         assertTrue(rerun2.output.contains("Reusing configuration cache."), rerun2.output)
-        assertTrue(
-            rerun2.output.contains("[:a:generateApi] Metalava completed: MISS_STORED"),
-            rerun2.output,
-        )
+        assertTrue(rerun2.output.contains("[:a:generateApi] Metalava completed: MISS_STORED"), rerun2.output)
     }
 
     @Test
@@ -435,20 +394,12 @@ class WorkerCacheFunctionalTest {
         val localCacheDir = tempDir.resolve("debug-log-cache").apply { mkdirs() }
 
         writeGradleProperties(projectDir)
-        projectDir.resolve("settings.gradle.kts").writeText(
-            settingsWithLocalCache("test-debug-logging", localCacheDir)
-        )
-        projectDir.resolve("build.gradle.kts").writeText(javaLibraryPluginBuild())
+        writeSettings(projectDir, "test-debug-logging", localCacheDir)
+        writeJavaPluginBuild(projectDir)
         writeJavaGreeter(projectDir, version = 1)
 
-        fun runGradle(vararg args: String) = GradleRunner.create()
-            .withProjectDir(projectDir)
-            .withPluginClasspath()
-            .withArguments(*args)
-            .build()
-
         // 1. Default run without -Dorg.gradle.caching.debug=true stays quiet on hash calculation / hit details.
-        val quietRun = runGradle("generateApi")
+        val quietRun = runGradle(projectDir, "generateApi")
         assertEquals(TaskOutcome.SUCCESS, quietRun.task(":generateApi")?.outcome, quietRun.output)
         assertFalse(quietRun.output.contains("Appending implementation to worker cache key"), quietRun.output)
         assertFalse(quietRun.output.contains("Worker build cache key is"), quietRun.output)
@@ -457,7 +408,7 @@ class WorkerCacheFunctionalTest {
 
         // 2. Delete output and enable -Dorg.gradle.caching.debug=true -> reuses CC, logs hash inputs + key + HIT.
         assertTrue(projectDir.resolve("api").deleteRecursively())
-        val hitDebugRun = runGradle("generateApi", "-Dorg.gradle.caching.debug=true")
+        val hitDebugRun = runGradle(projectDir, "generateApi", "-Dorg.gradle.caching.debug=true")
         assertEquals(TaskOutcome.SUCCESS, hitDebugRun.task(":generateApi")?.outcome, hitDebugRun.output)
         assertTrue(hitDebugRun.output.contains("Reusing configuration cache."), hitDebugRun.output)
 
@@ -505,7 +456,7 @@ class WorkerCacheFunctionalTest {
 
         // 3. Edit source and run with -Dorg.gradle.caching.debug=true -> new cache key, logs MISS + stored.
         writeJavaGreeter(projectDir, version = 2)
-        val missDebugRun = runGradle("generateApi", "-Dorg.gradle.caching.debug=true")
+        val missDebugRun = runGradle(projectDir, "generateApi", "-Dorg.gradle.caching.debug=true")
         assertEquals(TaskOutcome.SUCCESS, missDebugRun.task(":generateApi")?.outcome, missDebugRun.output)
         assertTrue(missDebugRun.output.contains("Reusing configuration cache."), missDebugRun.output)
 
@@ -524,7 +475,7 @@ class WorkerCacheFunctionalTest {
         )
 
         // 4. --rerun-tasks with -Dorg.gradle.caching.debug=true logs skipped lookup reason + stored entry.
-        val rerunDebugRun = runGradle("generateApi", "--rerun-tasks", "-Dorg.gradle.caching.debug=true")
+        val rerunDebugRun = runGradle(projectDir, "generateApi", "--rerun-tasks", "-Dorg.gradle.caching.debug=true")
         assertTrue(rerunDebugRun.output.contains("Reusing configuration cache."), rerunDebugRun.output)
         assertTrue(
             rerunDebugRun.output.contains(
@@ -541,7 +492,12 @@ class WorkerCacheFunctionalTest {
 
         // 5. --no-build-cache with -Dorg.gradle.caching.debug=true logs disabled status.
         assertTrue(projectDir.resolve("api").deleteRecursively())
-        val disabledDebugRun = runGradle("generateApi", "--no-build-cache", "-Dorg.gradle.caching.debug=true")
+        val disabledDebugRun = runGradle(
+            projectDir,
+            "generateApi",
+            "--no-build-cache",
+            "-Dorg.gradle.caching.debug=true",
+        )
         assertTrue(disabledDebugRun.output.contains("Reusing configuration cache."), disabledDebugRun.output)
         assertTrue(
             disabledDebugRun.output.contains(
@@ -551,74 +507,27 @@ class WorkerCacheFunctionalTest {
         )
     }
 
-    private fun writeGradleProperties(projectDir: File) {
-        projectDir.resolve("gradle.properties").writeText(
-            """
-            org.gradle.caching=true
-            org.gradle.configuration-cache=true
-            """.trimIndent()
-        )
-    }
+    private data class TwoSubprojects(
+        val rootDir: File,
+        val localCacheDir: File,
+        val projectADir: File,
+        val projectBDir: File,
+    )
 
-    private fun settingsWithLocalCache(
-        projectName: String,
-        localCacheDir: File,
-        includes: List<String> = emptyList(),
-    ): String = buildString {
-        appendLine("import java.io.File")
-        appendLine()
-        appendLine("dependencyResolutionManagement {")
-        appendLine("    repositories {")
-        appendLine("        google()")
-        appendLine("        mavenCentral()")
-        appendLine("    }")
-        appendLine("}")
-        appendLine()
-        appendLine("""rootProject.name = "$projectName"""")
-        if (includes.isNotEmpty()) {
-            appendLine("include(${includes.joinToString(", ") { "\"$it\"" }})")
-        }
-        appendLine()
-        appendLine("buildCache {")
-        appendLine("    local {")
-        appendLine("""        directory = File("${localCacheDir.invariantSeparatorsPath}")""")
-        appendLine("    }")
-        appendLine("}")
-    }
+    private fun setupTwoSubprojects(projectName: String): TwoSubprojects {
+        val projectDir = tempDir.resolve("$projectName-project").apply { mkdirs() }
+        val localCacheDir = tempDir.resolve("$projectName-local-cache").apply { mkdirs() }
 
-    private fun javaLibraryPluginBuild(): String = """
-        plugins {
-            id("java-library")
-            id("MyProjectPlugin")
-        }
-    """.trimIndent()
+        writeGradleProperties(projectDir)
+        writeSettings(projectDir, projectName, localCacheDir, includes = listOf(":a", ":b"))
 
-    private fun writeJavaGreeter(
-        projectDir: File,
-        className: String = "Greeter",
-        version: Int,
-    ) {
-        val src = projectDir.resolve("src/main/java/org/example/$className.java")
-        src.parentFile.mkdirs()
-        val extraMethod = if (version >= 2) {
-            """
+        val projectADir = projectDir.resolve("a").apply { mkdirs() }
+        val projectBDir = projectDir.resolve("b").apply { mkdirs() }
+        writeJavaPluginBuild(projectADir)
+        writeJavaPluginBuild(projectBDir)
+        writeJavaGreeter(projectADir, className = "GreeterA", version = 1)
+        writeJavaGreeter(projectBDir, className = "GreeterB", version = 1)
 
-                public String farewell(String name) {
-                    return "Bye, " + name;
-                }"""
-        } else {
-            ""
-        }
-        src.writeText(
-            """
-            package org.example;
-
-            public class $className {
-                public String greet(String name) {
-                    return "Hello, " + name;
-                }$extraMethod
-            }
-            """.trimIndent()
-        )
+        return TwoSubprojects(projectDir, localCacheDir, projectADir, projectBDir)
     }
 }
